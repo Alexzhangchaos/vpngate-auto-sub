@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Part of the vpngate-home skill package -- see ../SKILL.md for the full playbook.
-"""Build a Mihomo (Clash) config from the VPN Gate node list: per-country pool +
-url-test auto-switch group.
+"""Build a Mihomo (Clash) config from the VPN Gate node list: per-country pools +
+url-test auto-switch groups. Default JP+KR dual pool (v0.4.0); --country takes a
+comma list (JP,KR main; RU,TH thin spare pools).
 
 Pipeline: fetch CSV (online from the VPN Gate API, or a local snapshot via --csv)
 -> filter by --country -> Score pre-rank (wider candidate net) -> fast IP reputation
@@ -31,8 +32,8 @@ overwrite the previous output file. Output YAML and the cache JSON are written
 atomically (.tmp + os.replace). stdout carries only the JSON summary; all
 diagnostics go to stderr.
 """
-import argparse, base64, csv, io, re, sys, json, os, time
-import urllib.request, urllib.error
+import argparse, base64, csv, hashlib, io, ipaddress, re, sys, json, os, tempfile, time
+import urllib.request, urllib.error, urllib.parse
 
 # HTTPS only, deliberately no plain-HTTP fallback: list contents are not
 # just displayed -- harvest.py feeds node configs to a real openvpn binary
@@ -46,26 +47,76 @@ CAND_EXTRA = 6              # candidate net = TOP_N + CAND_EXTRA, so demotion ha
 BATCH_MAX = 100             # ip-api /batch hard limit per request
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ip_check_cache.json")
 CACHE_TTL = 6 * 3600
+UR_PROXY_NAME = "UR兜底"  # optional URnetwork hosted-proxy fallback (v0.5.0)
 
 CHECK_ENABLED = os.environ.get("VPNGATE_IP_CHECK", "1") != "0"
 CHECK_BUDGET = float(os.environ.get("VPNGATE_IP_CHECK_BUDGET")
                      or os.environ.get("VPNGATE_CHECK_BUDGET", "25"))  # seconds, whole check stage
 
 
+REQUIRED_CSV_FIELDS = ("HostName", "IP", "CountryShort", "Score", "Speed",
+                       "NumVpnSessions", "OpenVPN_ConfigData_Base64")
+
+
+def validate_csv_text(raw):
+    """Reject a truncated / malformed node list instead of treating the
+    surviving rows as the whole pool (a partial list would delist live
+    pins and activate a shrunken pool). The live API wraps the CSV in
+    '*vpn_servers' ... '*' markers; when the opening marker is present
+    the closing one is required. Every data row must carry every header
+    field (a cut-off last line shows up as missing fields / extra
+    columns). Raises ValueError with a short reason."""
+    lines = [l for l in str(raw).splitlines() if l.strip()]
+    if not lines:
+        raise ValueError("empty node list")
+    if lines[0].strip() == "*vpn_servers" and lines[-1].strip() != "*":
+        raise ValueError("node list truncated (no closing '*' marker)")
+    body = [l for l in lines if not l.startswith("*")]
+    body = [l[1:] if l.startswith("#") else l for l in body]
+    if not body:
+        raise ValueError("node list has no header row")
+    reader = csv.DictReader(io.StringIO("\n".join(body)))
+    fields = reader.fieldnames or []
+    missing = [f for f in REQUIRED_CSV_FIELDS if f not in fields]
+    if missing:
+        raise ValueError("node list header missing fields: %s"
+                         % ",".join(missing))
+    rows = 0
+    for r in reader:
+        rows += 1
+        if None in r or any(r.get(f) is None for f in fields):
+            raise ValueError("node list row %d is truncated/malformed" % rows)
+    if not rows:
+        raise ValueError("node list has no data rows")
+    return raw
+
+
 def fetch_csv_text(csv_path):
     """Return the raw VPN Gate CSV text, from a local snapshot or online.
     Online fetch failure is fatal: exit non-zero instead of silently reusing
     stale data (stale nodes are worse than a loud failure -- cron keeps the
-    last good subscription because we never overwrite on failure)."""
+    last good subscription because we never overwrite on failure). The
+    body is integrity-checked (Content-Length + validate_csv_text) so a
+    truncated-but-200 response is a loud failure, not a shrunken pool."""
     if csv_path:
         with open(csv_path, "rb") as f:
-            return f.read().decode("utf-8", errors="replace")
+            raw = f.read().decode("utf-8", errors="replace")
+        try:
+            return validate_csv_text(raw)
+        except ValueError as e:
+            print("ERROR: local CSV snapshot invalid: %s" % e, file=sys.stderr)
+            sys.exit(1)
     last_err = None
     for url in API_URLS:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         try:
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
-                return resp.read().decode("utf-8", errors="replace")
+                body = resp.read()
+                declared = resp.headers.get("Content-Length")
+                if declared is not None and int(declared) != len(body):
+                    raise ValueError("truncated response: Content-Length "
+                                     "%s, got %d bytes" % (declared, len(body)))
+            return validate_csv_text(body.decode("utf-8", errors="replace"))
         except Exception as e:
             last_err = e
             print("WARN: fetch from %s failed (%s)" % (url, e), file=sys.stderr)
@@ -75,6 +126,7 @@ def fetch_csv_text(csv_path):
 
 
 def parse_rows(raw, country):
+    validate_csv_text(raw)
     lines = [l for l in raw.splitlines() if l and not l.startswith("*")]
     lines = [l[1:] if l.startswith("#") else l for l in lines]
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
@@ -107,9 +159,45 @@ def parse_rows(raw, country):
 def _load_cache():
     try:
         with open(CACHE_PATH) as f:
-            return json.load(f)
+            cache = json.load(f)
+            return {ip: entry for ip, entry in cache.items()
+                    if isinstance(entry, dict) and isinstance(entry.get("ts"), (int, float))
+                    and isinstance(entry.get("v"), dict)
+                    and all(isinstance(entry["v"].get(key), bool) for key in ("hosting", "proxy"))}
     except Exception:
         return {}
+
+# Remote-vs-CSV-IP consistency (round-4 review): reputation verdicts are
+# for the CSV IP, but Mihomo connects to the embedded config's remote.
+# IP-literal remotes that differ from the CSV IP are excluded -- unless
+# mismatches are so common the data source itself must be misaligned
+# (checked >= 4 and mismatch ratio > 50%), in which case excluding
+# would gut the pool: degrade to marking nodes in the report instead.
+REMOTE_MISMATCH_DEGRADE_MIN_CHECKED = 4
+REMOTE_MISMATCH_DEGRADE_RATIO = 0.5
+LAST_REMOTE_STATS = {}
+
+
+def _atomic_write_text(path, text):
+    """Atomic 0600 write via unpredictable same-dir temp (mkstemp).
+    A predictable tmp.<pid> name could be pre-planted as a symlink."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
 
 def _save_cache(cache):
     # Prune expired entries on save so the file cannot grow without bound,
@@ -117,18 +205,33 @@ def _save_cache(cache):
     now = time.time()
     cache = {ip: ent for ip, ent in cache.items()
              if now - ent.get("ts", 0) < CACHE_TTL}
-    # Temp name carries the pid: two country runs in the same cron minute would
-    # otherwise share one .tmp and stomp each other. Clean up on failure.
-    tmp = "%s.tmp.%d" % (CACHE_PATH, os.getpid())
     try:
-        with open(tmp, "w") as f:
-            json.dump(cache, f)
-        os.replace(tmp, CACHE_PATH)
+        _atomic_write_text(CACHE_PATH, json.dumps(cache))
     except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        pass
+
+def ip_api_url(path):
+    """ip-api endpoint URL. The free tier is plain HTTP only (HTTPS is a
+    paid feature), so the default stays HTTP -- but verdicts now also
+    gate pin admission, not just ranking, so a paid key can move the
+    whole reputation channel to HTTPS: set VPNGATE_IP_API_KEY (uses
+    pro.ip-api.com) or VPNGATE_IP_API_BASE=https://<host> (must be
+    HTTPS; an http:// override is refused so the knob cannot quietly
+    downgrade an already-HTTPS setup)."""
+    base = os.environ.get("VPNGATE_IP_API_BASE", "").strip().rstrip("/")
+    key = os.environ.get("VPNGATE_IP_API_KEY", "").strip()
+    if base:
+        if not base.startswith("https://"):
+            raise ValueError("VPNGATE_IP_API_BASE must be https://")
+    elif key:
+        base = "https://pro.ip-api.com"
+    else:
+        base = "http://ip-api.com"
+    url = base + path
+    if key:
+        url += ("&" if "?" in url else "?") + "key=" + urllib.parse.quote(key)
+    return url
+
 
 def ip_check(ips):
     """Return (verdicts, degraded, elapsed).
@@ -155,37 +258,45 @@ def ip_check(ips):
         else:
             todo.append(ip)
     if todo:
-        try:
-            for i in range(0, len(todo), BATCH_MAX):
-                chunk = todo[i:i + BATCH_MAX]
-                body = json.dumps([{"query": ip} for ip in chunk]).encode()
-                # ip-api's free tier is plain HTTP only (HTTPS is a paid
-                # feature). Accepted: verdicts only affect ranking, never
-                # admission to execute anything; a spoofed answer can at
-                # worst mis-rank nodes for one cycle.
+        # Per-chunk failure isolation: one failed batch must not wipe
+        # verdicts already obtained (cache or earlier chunks) -- those
+        # IPs stay known, only the failed chunk degrades to unknown.
+        for i in range(0, len(todo), BATCH_MAX):
+            chunk = todo[i:i + BATCH_MAX]
+            body = json.dumps([{"query": ip} for ip in chunk]).encode()
+            remaining = CHECK_BUDGET - (time.monotonic() - t0)
+            if remaining <= 0:
+                print("WARN: IP check budget exhausted; %d IPs unknown"
+                      % sum(1 for v in verdicts.values() if v is None),
+                      file=sys.stderr)
+                break
+            try:
                 req = urllib.request.Request(
-                    "http://ip-api.com/batch?fields=query,status,proxy,hosting",
+                    ip_api_url("/batch?fields=query,status,proxy,hosting"),
                     data=body, headers={"Content-Type": "application/json"})
-                timeout = max(1.0, min(15.0, CHECK_BUDGET - (time.monotonic() - t0)))
+                timeout = min(15.0, remaining)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if not isinstance(data, list):
                     raise ValueError("ip-api batch returned non-list: %s"
                                      % type(data).__name__)
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    ip = item.get("query")
-                    if ip in verdicts and item.get("status") == "success":
-                        v = {"flagged": bool(item.get("hosting")),
-                             "proxy": bool(item.get("proxy")),
-                             "hosting": bool(item.get("hosting"))}
-                        verdicts[ip] = v
-                        cache[ip] = {"ts": now, "v": v}
-            _save_cache(cache)
-        except Exception as e:
-            print("WARN: IP check failed (%s); ranking by Score only" % e, file=sys.stderr)
-            return {ip: None for ip in ips}, True, time.monotonic() - t0
+            except Exception as e:
+                print("WARN: IP check batch failed (%s); %d IPs unknown, "
+                      "keeping verdicts already obtained"
+                      % (e, len(chunk)), file=sys.stderr)
+                continue
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                ip = item.get("query")
+                if (ip in chunk and item.get("status") == "success"
+                        and all(isinstance(item.get(key), bool) for key in ("hosting", "proxy"))):
+                    v = {"flagged": bool(item.get("hosting")),
+                         "proxy": bool(item.get("proxy")),
+                         "hosting": bool(item.get("hosting"))}
+                    verdicts[ip] = v
+                    cache[ip] = {"ts": now, "v": v}
+        _save_cache(cache)
     elapsed = time.monotonic() - t0
     degraded = any(v is None for v in verdicts.values())
     if degraded:
@@ -194,19 +305,126 @@ def ip_check(ips):
     return verdicts, degraded, elapsed
 
 
+# ---------------- optional URnetwork fallback exit (v0.5.0) ----------------
+# URnetwork (ur.io) free plan: 30 GiB/day, ONE active HTTPS hosted proxy,
+# exits through community providers in many countries. It is the STABILITY
+# tier only: slow, exit IP not pinned, some providers sit on hosting
+# networks. The JP/KR pools stay primary; UR sits at the tail of the auto
+# fallback, before REJECT, so it carries traffic only when every pool is
+# down (explicit degradation, never a silent IP jump for pinned work --
+# pinned entries never route via UR). No UR config = v0.4 behavior exactly.
+# The proxy URL carries its token as the only credential: treat it like a
+# password, keep it in a 0600 file, never commit it.
+
+def parse_ur_proxy(url):
+    """Parse an URnetwork hosted-proxy URL into Mihomo fields.
+    Accepts https://<token>.<host>:<port> (every plan) and
+    socks5h://<token>:x@<host>:<port> (UR Pro). Raises ValueError with a
+    token-free message on anything else."""
+    url = str(url or "").strip()
+    u = urllib.parse.urlsplit(url)
+    if u.scheme == "https" and u.hostname and u.port:
+        return {"type": "http", "server": u.hostname, "port": u.port,
+                "tls": True, "username": None, "password": None}
+    if u.scheme in ("socks5h", "socks5") and u.hostname and u.port and u.username:
+        return {"type": "socks5", "server": u.hostname, "port": u.port,
+                "tls": False, "username": urllib.parse.unquote(u.username),
+                "password": urllib.parse.unquote(u.password or "x")}
+    raise ValueError("unrecognized UR proxy URL shape (want "
+                     "https://<token>.<host>:<port> or "
+                     "socks5h://<token>:x@<host>:<port>)")
+
+
+def ur_proxy_block(url):
+    """Mihomo proxy block for the UR fallback exit."""
+    f = parse_ur_proxy(url)
+    lines = ['  - name: %s' % json.dumps(UR_PROXY_NAME),
+             "    type: %s" % f["type"],
+             "    server: %s" % json.dumps(f["server"]),
+             "    port: %d" % f["port"]]
+    if f["username"]:
+        lines.append("    username: %s" % json.dumps(f["username"]))
+        lines.append("    password: %s" % json.dumps(f["password"]))
+    if f["tls"]:
+        lines.append("    tls: true")
+        lines.append("    sni: %s" % f["server"])
+    lines.append("    udp: false")
+    return "\n".join(lines)
+
+
+def load_ur_proxy(cli_url=None, cli_file=None, default_file=None):
+    """Resolve the optional UR proxy URL: --ur-proxy > $VPNGATE_UR_PROXY >
+    --ur-proxy-file > default_file (harvest: <dir>/ur-proxy.txt if present).
+    Returns the URL string or None. Warns if the file is group/world
+    readable -- the URL is a credential."""
+    if cli_url:
+        return cli_url.strip()
+    env = os.environ.get("VPNGATE_UR_PROXY", "").strip()
+    if env:
+        return env
+    path = cli_file or default_file
+    if path and os.path.exists(path):
+        try:
+            mode = os.stat(path).st_mode & 0o777
+            if mode & 0o077:
+                print("WARN: UR proxy file %s is mode %o; chmod 600 it "
+                      "(the URL is a credential)" % (path, mode),
+                      file=sys.stderr)
+        except OSError:
+            pass
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    return line
+    return None
+
+
+def check_ur_exit(url, timeout=20):
+    """Purity-check the UR exit before trusting it as fallback: fetch the
+    exit IP through the proxy, then ip-api hosting/proxy verdict.
+    Returns (status, detail): status in {"clean","proxy","hosting",
+    "unknown"}. HTTPS proxies only (stdlib has no SOCKS client); SOCKS5
+    returns unknown. Never raises, never logs the token."""
+    f = parse_ur_proxy(url)
+    if f["type"] != "http":
+        return "unknown", "socks5 exit not checked (no stdlib socks client)"
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": url, "https": url}))
+        req = urllib.request.Request(
+            ip_api_url("/json/?fields=status,query,countryCode,proxy,hosting"),
+            headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(req, timeout=timeout) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if d.get("status") != "success":
+            return "unknown", "ip-api via UR proxy: %s" % d.get("status")
+        detail = "exit %s (%s) proxy=%s hosting=%s" % (
+            d.get("query"), d.get("countryCode"),
+            d.get("proxy"), d.get("hosting"))
+        if d.get("hosting"):
+            return "hosting", detail
+        return ("proxy" if d.get("proxy") else "clean"), detail
+    except Exception as e:
+        return "unknown", "UR exit check failed: %s" % type(e).__name__
+
+
 def parse_ovpn(b64):
-    cfg = base64.b64decode(b64).decode("utf-8", errors="replace")
+    cfg = base64.b64decode("".join(str(b64).split()), validate=True).decode(
+        "utf-8", errors="replace")
     def block(tag):
         m = re.search(r"<%s>\s*(.*?)\s*</%s>" % (tag, tag), cfg, re.S)
         return m.group(1).strip() if m else None
     remote = re.search(r"^remote\s+(\S+)\s+(\d+)", cfg, re.M)
-    proto = re.search(r"^proto\s+(\w+)", cfg, re.M)
+    proto = re.search(r"^proto\s+([A-Za-z0-9-]+)", cfg, re.M)
     cipher = re.search(r"^cipher\s+(\S+)", cfg, re.M)
     auth = re.search(r"^auth\s+(\S+)", cfg, re.M)
     return {
         "server": remote.group(1) if remote else None,
-        "port": int(remote.group(2)) if remote else 1194,
-        "proto": (proto.group(1).lower() if proto else "tcp"),
+        "port": int(remote.group(2)) if remote else None,
+        # No proto line = unknown protocol, NOT tcp: --tcp-only must
+        # not admit a node whose protocol could not be parsed.
+        "proto": (proto.group(1).lower() if proto else None),
         "cipher": cipher.group(1) if cipher else "AES-128-CBC",
         "auth": auth.group(1).upper() if auth else "SHA1",
         "ca": block("ca"), "cert": block("cert"), "key": block("key"),
@@ -217,31 +435,95 @@ def yq(s, indent):
     return "\n".join(pad + l for l in s.splitlines())
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description="Build a Mihomo subscription from the VPN Gate node list.")
-    ap.add_argument("--country", default="JP",
-                    help="country code to build the pool for (default: JP)")
-    ap.add_argument("--out", default=None,
-                    help="output YAML path (default: vpngate-{country}.yaml)")
-    ap.add_argument("--top-n", type=int, default=8,
-                    help="main pool size (default: 8)")
-    ap.add_argument("--min-main", type=int, default=3,
-                    help="main pool floor; hosting-flagged spares only top up to this "
-                         "(default: 3)")
-    ap.add_argument("--csv", default=None,
-                    help="local VPN Gate CSV snapshot to read instead of fetching online")
-    ap.add_argument("--tcp-only", action="store_true",
-                    help="drop proto: udp nodes (needed when the dialer front cannot carry UDP, e.g. form 4 Worker front)")
-    args = ap.parse_args()
+def clean_name_part(s, limit=24):
+    """Whitelist-clean a node-supplied string for use inside a quoted YAML
+    name: quotes/backslashes/control chars from a hostile or odd HostName
+    must not break (or inject into) the generated config."""
+    s = re.sub(r"[^A-Za-z0-9._-]", "-", str(s or ""))
+    s = re.sub(r"-{2,}", "-", s).strip("-._")[:limit].strip("-._")
+    return s or "node"
 
-    country = args.country.upper()
-    top_n = args.top_n
-    min_main = args.min_main
-    out_path = args.out or "vpngate-%s.yaml" % country.lower()
 
-    raw = fetch_csv_text(args.csv)
+def node_name(country, r):
+    """The ONE node naming rule (build_clash + harvest share it): cleaned
+    hostname truncated to 24 chars PLUS a 4-hex suffix hashed from IP +
+    full hostname, so same-prefix nodes never collide after truncation
+    (Mihomo rejects/overwrites duplicate proxy names)."""
+    host = str(r.get("HostName", "")).replace("public-vpn", "pubvpn")
+    suffix = hashlib.sha1(
+        ("%s|%s" % (r.get("IP", ""), host)).encode()).hexdigest()[:4]
+    return "%s-%s-%s" % (country, clean_name_part(host), suffix)
+
+
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def safe_token(s):
+    """True if a node-supplied scalar (server/cipher/auth) is safe to emit
+    unquoted into YAML; anything else means skip the node, not sanitize
+    silently into a different value."""
+    return bool(s) and bool(_TOKEN_RE.match(str(s)))
+
+
+def _remote_unverified(server):
+    try:
+        ipaddress.ip_address(server)
+        return False
+    except ValueError:
+        return True
+
+
+def build_country_pool(raw, country, top_n, min_main, tcp_only):
+    """One country's pool: (proxy_blocks, names, report, verdicts, degraded, elapsed)."""
     rows = parse_rows(raw, country)
+    eligible = []
+    remote_checked = remote_mismatch = 0
+    mismatch_hosts = set()
+    for item in rows:
+        row = item[3]
+        if not row.get("HostName") or not row.get("IP"):
+            continue
+        try:
+            parsed = parse_ovpn(row["OpenVPN_ConfigData_Base64"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        proto = parsed["proto"] or ""
+        if not (proto.startswith("tcp") or proto.startswith("udp")):
+            continue
+        if tcp_only and not proto.startswith("tcp"):
+            continue
+        if not (parsed["port"] and 1 <= parsed["port"] <= 65535):
+            continue
+        if parsed["ca"] and all(safe_token(parsed[key]) for key in ("server", "cipher", "auth")):
+            # Reputation is checked on the CSV IP; the connection goes to
+            # the embedded remote. Only IP-literal remotes can be compared
+            # without DNS -- hostname remotes stay unverified (match=None
+            # in the report), never silently treated as verified.
+            try:
+                remote_ip = str(ipaddress.ip_address(parsed["server"]))
+            except ValueError:
+                remote_ip = None
+            if remote_ip is not None:
+                remote_checked += 1
+                if remote_ip != row["IP"]:
+                    remote_mismatch += 1
+                    mismatch_hosts.add(row["HostName"])
+            eligible.append(item)
+    ratio = (remote_mismatch / remote_checked) if remote_checked else 0.0
+    degrade = (remote_checked >= REMOTE_MISMATCH_DEGRADE_MIN_CHECKED
+               and ratio > REMOTE_MISMATCH_DEGRADE_RATIO)
+    LAST_REMOTE_STATS[country] = {
+        "checked": remote_checked, "mismatch": remote_mismatch,
+        "ratio": round(ratio, 3),
+        "action": "degrade-mark" if degrade else "exclude"}
+    if remote_checked:
+        print("remote-check %s: checked=%d mismatch=%d ratio=%.1f%% action=%s"
+              % (country, remote_checked, remote_mismatch, ratio * 100,
+                 LAST_REMOTE_STATS[country]["action"]), file=sys.stderr)
+    if mismatch_hosts and not degrade:
+        eligible = [x for x in eligible
+                    if x[3]["HostName"] not in mismatch_hosts]
+    rows = eligible
     pub = [x for x in rows if x[3]["HostName"].startswith("public-vpn")]
     oth = [x for x in rows if not x[3]["HostName"].startswith("public-vpn")]
     # Wider candidate net than the final pool, keeping the public-vpn preference:
@@ -252,17 +534,6 @@ def main():
     picked_pub = pub[:min(6, cand_n)]
     rows = picked_pub + oth[:cand_n - len(picked_pub)]
     rows.sort(key=lambda x: -x[0])
-
-    if args.tcp_only:
-        kept = []
-        for item in rows:
-            try:
-                if parse_ovpn(item[3]["OpenVPN_ConfigData_Base64"])["proto"] == "udp":
-                    continue
-            except Exception:
-                pass
-            kept.append(item)
-        rows = kept
 
     verdicts, check_degraded, check_elapsed = ip_check([r["IP"] for (_, _, _, r) in rows])
 
@@ -297,8 +568,12 @@ def main():
             print("skip", r["HostName"], e, file=sys.stderr); continue
         if not o["server"] or not o["ca"]:
             print("skip incomplete", r["HostName"], file=sys.stderr); continue
+        if not all(safe_token(o[k]) for k in ("server", "cipher", "auth")):
+            print("skip unsafe yaml field", r["HostName"], file=sys.stderr)
+            continue
         is_spare = r["IP"] in spare_ips
-        name = "%s-%02d-%s%s" % (country, i, r["HostName"][:18],
+        name = "%s-%02d-%s%s" % (country, i,
+                                 node_name(country, r)[len(country) + 1:],
                                  "·备胎-已标记" if is_spare else "")
         names.append(name)
         v = verdicts.get(r["IP"])
@@ -307,7 +582,10 @@ def main():
                        "tier": "spare" if is_spare else "main",
                        "ip_flagged": (v["flagged"] if v else None),
                        "ip_check": ({"proxy": v["proxy"], "hosting": v["hosting"]} if v else None),
-                       "server": o["server"], "port": o["port"], "proto": o["proto"]})
+                       "server": o["server"], "port": o["port"], "proto": o["proto"],
+                       "remote_ip_match": (False if r["HostName"] in mismatch_hosts
+                                           else None if _remote_unverified(o["server"])
+                                           else True)})
         p = []
         p.append('  - name: "%s"' % name)
         p.append("    type: openvpn")
@@ -336,13 +614,163 @@ def main():
             p.append(yq(o["key"], 6))
         proxies.append("\n".join(p))
 
-    # Empty-pool fuse: never overwrite a good subscription with an empty one.
     if not names:
-        print("ERROR: no usable %s nodes in this run; keeping previous %s untouched"
-              % (country, out_path), file=sys.stderr)
-        sys.exit(1)
+        print("WARN: no usable %s nodes in this run" % country, file=sys.stderr)
 
-    group_list = "\n".join('      - "%s"' % n for n in names)
+    return proxies, names, report, verdicts, check_degraded, check_elapsed
+
+
+def parse_countries(spec):
+    out = []
+    for c in str(spec).split(","):
+        c = c.strip().upper()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Build a Mihomo subscription from the VPN Gate node list.")
+    ap.add_argument("--country", default="JP,KR",
+                    help="country code(s), comma-separated (default: JP,KR dual pool; "
+                         "RU/TH are thin spare pools; single code = legacy single pool)")
+    ap.add_argument("--out", default=None,
+                    help="output YAML path (default: vpngate-{countries}.yaml)")
+    ap.add_argument("--top-n", type=int, default=8,
+                    help="main pool size per country (default: 8)")
+    ap.add_argument("--min-main", type=int, default=3,
+                    help="main pool floor per country; hosting-flagged spares only "
+                         "top up to this (default: 3)")
+    ap.add_argument("--csv", default=None,
+                    help="local VPN Gate CSV snapshot to read instead of fetching online")
+    ap.add_argument("--ur-proxy", default=None,
+                    help="optional URnetwork hosted-proxy URL as fallback exit "
+                         "(or $VPNGATE_UR_PROXY); tail of auto fallback, before REJECT")
+    ap.add_argument("--ur-proxy-file", default=None,
+                    help="file holding the UR proxy URL (keep mode 0600)")
+    ap.add_argument("--check-ur", action="store_true",
+                    help="purity-check the UR exit (ip-api hosting/proxy) before "
+                         "generating; hosting=true exit aborts generation")
+    ap.add_argument("--no-ur", action="store_true",
+                    help="ignore any UR proxy config (env/file)")
+    ap.add_argument("--tcp-only", action="store_true",
+                    help="drop proto: udp nodes (needed when the dialer front cannot carry UDP, e.g. form 4 Worker front)")
+    args = ap.parse_args()
+    if args.top_n < 1:
+        ap.error("--top-n must be >= 1")
+    if args.min_main < 0:
+        ap.error("--min-main must be >= 0")
+
+    ur_url = None if args.no_ur else load_ur_proxy(args.ur_proxy, args.ur_proxy_file)
+    if ur_url:
+        try:
+            parse_ur_proxy(ur_url)
+        except ValueError as e:
+            print("ERROR: %s" % e, file=sys.stderr); return 1
+        if args.check_ur:
+            status, detail = check_ur_exit(ur_url)
+            print("UR exit check: %s (%s)" % (status, detail), file=sys.stderr)
+            if status == "hosting":
+                print("ERROR: UR exit is on a hosting network; pick another "
+                      "location/proxy on ur.io, config not overwritten",
+                      file=sys.stderr)
+                return 1
+    countries = parse_countries(args.country)
+    if not countries:
+        print("ERROR: no country given", file=sys.stderr); return 1
+    out_path = args.out or "vpngate-%s.yaml" % "-".join(c.lower() for c in countries)
+
+    raw = fetch_csv_text(args.csv)
+    all_proxies, all_names, all_report = [], [], []
+    per_country = {}
+    verdicts_all, degraded_any, elapsed_total = {}, False, 0.0
+    for country in countries:
+        proxies, names, report, verdicts, degraded, elapsed = build_country_pool(
+            raw, country, args.top_n, args.min_main, args.tcp_only)
+        per_country[country] = names
+        all_proxies += proxies; all_names += names; all_report += report
+        verdicts_all.update(verdicts)
+        degraded_any = degraded_any or degraded
+        elapsed_total += elapsed
+        print("country %s: %d nodes" % (country, len(names)), file=sys.stderr)
+
+    # Empty-pool fuse: never overwrite a good subscription with an empty one.
+    # A single empty country in a multi-pool run degrades to the rest, loudly.
+    if not all_names and not ur_url:
+        print("ERROR: no usable nodes for %s; keeping previous %s untouched"
+              % (",".join(countries), out_path), file=sys.stderr)
+        return 1
+    if not all_names:
+        print("WARN: pools empty; config carries UR fallback only",
+              file=sys.stderr)
+    for country in countries:
+        if not per_country[country]:
+            print("WARN: country %s pool empty this run; config carries the rest"
+                  % country, file=sys.stderr)
+
+    def group_list(names):
+        return "\n".join('      - "%s"' % n for n in names)
+
+    single = len(countries) == 1
+    groups = []
+    auto_names = []
+    for country in countries:
+        names = per_country[country]
+        if not names:
+            continue
+        gname = "自动切换" if single else "自动切换-%s" % country
+        auto_names.append(gname)
+        groups.append("""  - name: "%s"
+    type: url-test
+    url: "https://1.1.1.1/cdn-cgi/trace"
+    expected-status: 200
+    interval: 180
+    tolerance: 80
+    lazy: false
+    proxies:
+%s""" % (gname, group_list(names)))
+    if not single and len(auto_names) > 1:
+        members = auto_names + ([UR_PROXY_NAME] if ur_url else [])
+        groups.append("""  - name: "自动切换"
+    type: fallback
+    url: "https://1.1.1.1/cdn-cgi/trace"
+    expected-status: 200
+    interval: 180
+    lazy: false
+    proxies:
+%s
+      - REJECT""" % group_list(members))
+    if len(auto_names) == 1 and auto_names[0] != "自动切换":
+        # one country came up empty: keep the DNS-referenced group name
+        groups[0] = groups[0].replace('name: "%s"' % auto_names[0],
+                                      'name: "自动切换"', 1)
+        auto_names = ["自动切换"]
+    if ur_url and (single or len(auto_names) <= 1):
+        # single-pool (or one pool empty / UR-only): wrap pool + UR in a
+        # fallback so UR carries only when the pool is down, REJECT last
+        members = (["自动切换"] if auto_names else []) + [UR_PROXY_NAME]
+        groups.append("""  - name: "自动切换总"
+    type: fallback
+    url: "https://1.1.1.1/cdn-cgi/trace"
+    expected-status: 200
+    interval: 180
+    lazy: false
+    proxies:
+%s
+      - REJECT""" % group_list(members))
+    sel_members = (["自动切换总"] if ur_url and (single or len(auto_names) <= 1)
+                   else ["自动切换"] if auto_names else [UR_PROXY_NAME])
+    sel_members += [g for g in auto_names if g not in sel_members]
+    if ur_url and UR_PROXY_NAME not in sel_members:
+        sel_members.append(UR_PROXY_NAME)
+    groups.append("""  - name: "节点选择"
+    type: select
+    proxies:
+%s
+%s""" % (group_list(sel_members), group_list(all_names)))
+
+    dns_group = sel_members[0]
     yaml = """mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -354,8 +782,8 @@ dns:
   ipv6: false
   enhanced-mode: redir-host
   nameserver:
-    - https://8.8.8.8/dns-query#自动切换
-    - https://1.1.1.1/dns-query#自动切换
+    - https://8.8.8.8/dns-query#%s
+    - https://1.1.1.1/dns-query#%s
   proxy-server-nameserver:
     - 223.5.5.5
     - 8.8.8.8
@@ -366,57 +794,43 @@ proxies:
 %s
 
 proxy-groups:
-  - name: "自动切换"
-    type: url-test
-    url: "http://www.gstatic.com/generate_204"
-    interval: 300
-    tolerance: 80
-    lazy: true
-    proxies:
-%s
-  - name: "节点选择"
-    type: select
-    proxies:
-      - "自动切换"
 %s
 
 rules:
   - MATCH,节点选择
-""" % ("\n".join(proxies), group_list, group_list)
+""" % (dns_group, dns_group,
+       "\n".join(all_proxies + ([ur_proxy_block(ur_url)] if ur_url else [])),
+       "\n".join(groups))
 
-    tmp_out = "%s.tmp.%d" % (out_path, os.getpid())
-    try:
-        with open(tmp_out, "w") as f:
-            f.write(yaml)
-        os.replace(tmp_out, out_path)
-    except Exception:
-        try:
-            os.unlink(tmp_out)
-        except OSError:
-            pass
-        raise
+    # 0600: the YAML can carry the UR credential and node keys.
+    _atomic_write_text(out_path, yaml)
 
-    # Counts come from the report (nodes actually written), not the pool lists:
-    # a node skipped during rendering must not inflate the reported numbers.
-    main_ok = sum(1 for x in report if x["tier"] == "main")
-    spare_ok = sum(1 for x in report if x["tier"] == "spare")
+    main_ok = sum(1 for x in all_report if x["tier"] == "main")
+    spare_ok = sum(1 for x in all_report if x["tier"] == "spare")
     print("nodes: %d (main %d, spares %d) -> %s"
-          % (len(names), main_ok, spare_ok, out_path), file=sys.stderr)
-    print(json.dumps(report, ensure_ascii=False), file=sys.stderr)
+          % (len(all_names), main_ok, spare_ok, out_path), file=sys.stderr)
+    print(json.dumps(all_report, ensure_ascii=False), file=sys.stderr)
     summary = {
-        "country": country,
+        "countries": countries,
+        "country": countries[0] if single else ",".join(countries),
         "out": out_path,
+        "ur_fallback": bool(ur_url),
+        "backup_names": [entry["name"] for entry in all_report
+                         if entry["host"].startswith("public-vpn") or entry["tier"] == "spare"],
         "ip_check": {
-            "sources": ["ip-api.com/batch (proxy/hosting)"],  # single source, see header comment
-            "degraded": check_degraded,
-            "candidates_checked": len(verdicts),
-            "flagged_candidates": sum(1 for v in verdicts.values() if v and v["flagged"]),
-            "proxy_candidates": sum(1 for v in verdicts.values() if v and v["proxy"] and not v["hosting"]),
-            "unknown_candidates": sum(1 for v in verdicts.values() if v is None),
-            "elapsed_sec": round(check_elapsed, 2),
+            "sources": ["ip-api.com/batch (proxy/hosting)"],
+            "degraded": degraded_any,
+            "candidates_checked": len(verdicts_all),
+            "flagged_candidates": sum(1 for v in verdicts_all.values() if v and v["flagged"]),
+            "proxy_candidates": sum(1 for v in verdicts_all.values() if v and v["proxy"] and not v["hosting"]),
+            "unknown_candidates": sum(1 for v in verdicts_all.values() if v is None),
+            "elapsed_sec": round(elapsed_total, 2),
         },
+        "remote_check": dict(LAST_REMOTE_STATS),
         "pool": {"main": main_ok, "spare_topped_up": spare_ok,
-                 "total": len(names), "min_main": min_main, "top_n": top_n},
+                 "total": len(all_names), "min_main": args.min_main,
+                 "top_n": args.top_n,
+                 "per_country": {c: len(per_country[c]) for c in countries}},
     }
     print(json.dumps(summary, ensure_ascii=False))
     return 0
